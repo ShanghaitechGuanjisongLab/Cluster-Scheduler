@@ -111,6 +111,21 @@ if ! flock -n 9; then
     export CUDA_VISIBLE_DEVICES="$GPUS"
     exec bash "$HERE/弹性worker.sh" 9>&-
 fi
+
+# 新主服务独占共享状态后，取消尚未启动的同名候选；已运行的竞争者会按锁协议加入为 worker，不得取消。
+CURRENT_JOB="${SLURM_JOB_ID:-}"
+if [[ ! "$CURRENT_JOB" =~ ^[0-9]+$ ]]; then
+    echo "❌ 主服务缺少有效的 SLURM_JOB_ID，拒绝清理其它同名作业" >&2
+    exit 2
+fi
+PEER_JOBS="$(squeue -h -u "${USER:-$(id -un)}" -n pepopt-loop -t PENDING -o '%A')" || { echo "❌ 无法列出其它主服务作业，拒绝启动" >&2; exit 1; }
+while read -r PEER_JOB; do
+    [[ "$PEER_JOB" =~ ^[0-9]+$ ]] || continue
+    if [[ "$PEER_JOB" != "$CURRENT_JOB" ]]; then
+        echo "主服务已持有共享锁，取消其它待启动主服务作业 $PEER_JOB"
+        scancel "$PEER_JOB" || { echo "❌ 取消主服务作业 $PEER_JOB 失败，拒绝启动" >&2; exit 1; }
+    fi
+done <<< "$PEER_JOBS"
 rm -f "$STOP_FLAG" "$RELOAD_FLAG" "$SERVICE_INFO"
 
 # ---- 资源声明 ----

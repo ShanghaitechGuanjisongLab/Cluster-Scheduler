@@ -34,7 +34,9 @@ class NativeFifoTests(unittest.TestCase):
                         break
                 else:
                     self.fail("隔离事件测试服务未启动")
-                编号 = int(查询("--output-mode=quiet", "submit", "--cpus=1", "--stdout=" + 目录 + "/task.out", "--stderr=" + 目录 + "/task.err", "--", "/usr/bin/true"))
+                任务名 = "sample_target_s1"
+                查询("--output-mode=quiet", "submit", "--name", 任务名, "--cpus=1",
+                   "--stdout=" + 目录 + "/task.out", "--stderr=" + 目录 + "/task.err", "--", "/usr/bin/true")
                 规范 = importlib.util.spec_from_file_location("af3_event_integration", 项目 / "af3适配" / "af3任务.py")
                 适配器 = importlib.util.module_from_spec(规范)
                 with patch.dict(os.environ, 环境):
@@ -49,8 +51,9 @@ class NativeFifoTests(unittest.TestCase):
                         if 工作者 is None:
                             工作者 = subprocess.Popen([二进制, "worker", "start", "--cpus=1", "--detect-resources=none", "--idle-timeout=5s", "--time-limit=15s"], env=环境, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-                    with patch.object(适配器, "time", Mock(wraps=适配器.time)) as 时钟:
-                        适配器.wait([编号], on_poll=回调)
+                    with patch.object(适配器, "time", Mock(wraps=适配器.time)) as 时钟, \
+                            patch("MSA预处理.ensure_prefetch", return_value=None):
+                        适配器.wait([任务名], on_poll=回调)
                         时钟.sleep.assert_not_called()
                     self.assertGreaterEqual(len(状态记录), 2)
                     self.assertEqual(状态记录[-1].get("finished"), 1)

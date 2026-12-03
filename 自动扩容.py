@@ -291,7 +291,8 @@ class Controller:
         if not access and not 启动模式:
             raise RuntimeError("没有可用 HQ server，先启动任务守护")
         digest = hashlib.sha256(access[-1].read_bytes() if access else str(self.state).encode()).hexdigest()[:10]
-        self.name = f"hq-bootstrap-{hashlib.sha256(str(self.state).encode()).hexdigest()[:10]}" if 启动模式 else f"hq-elastic-{digest}"
+        # 冷启动 bootstrap 与主循环统一为 pepopt-loop（Slurm 层只认这一个名字），看门狗只需检查 pepopt-loop 是否存在，不再区分 bootstrap/elastic。
+        self.name = "pepopt-loop" if 启动模式 else f"hq-elastic-{digest}"
         self.username = getpass.getuser()
         self.account = os.environ.get("TASKCTL_AUTO_ACCOUNT", os.environ.get("SLURM_JOB_ACCOUNT", self.username))
         self.env = dict(os.environ, TASKCTL_STATE=str(self.state),

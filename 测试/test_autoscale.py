@@ -219,6 +219,48 @@ class GpuResourceTests(unittest.TestCase):
             for 文件名 in ("service.info", "stop.requested", "reload.requested"):
                 self.assertEqual((状态目录 / 文件名).read_text(), "existing-owner")
 
+    def test_看门狗发现Server在线时不申请新作业(self):
+        with tempfile.TemporaryDirectory() as 目录:
+            根目录 = Path(目录)
+            中间层 = 根目录 / "中间层"
+            命令目录 = 根目录 / "命令"
+            (中间层 / "bin").mkdir(parents=True)
+            命令目录.mkdir()
+            状态目录 = 根目录 / "状态"
+            查询日志 = 根目录 / "hq.log"
+            队列标记 = 根目录 / "squeue.called"
+            for 名称, 内容 in {"hq": '#!/bin/bash\nprintf "%s\\n" "$HQ_SERVER_DIR" >> "$HQ_CALLS"\n', "squeue": '#!/bin/bash\ntouch "$SQUEUE_CALLS"\nexit 1\n', "python": '#!/bin/bash\nprintf "HTR1A,ASIC1A\\n"\n'}.items():
+                路径 = (中间层 / "bin" / 名称) if 名称 == "hq" else 命令目录 / 名称
+                路径.write_text(内容, encoding="utf-8")
+                路径.chmod(0o755)
+            环境 = dict(os.environ, TASKCTL_HOME=str(中间层), TASKCTL_STATE=str(状态目录), TASKCTL_PYTHON=str(命令目录 / "python"), PEPOPT_DB_ROOT=str(根目录 / "数据库"), HQ_CALLS=str(查询日志), SQUEUE_CALLS=str(队列标记), PATH=str(命令目录) + os.pathsep + os.environ["PATH"], CONDA_SH=str(根目录 / "无conda"))
+            脚本 = ROOT.parent / "Optimize-peptide-sequences" / "作业脚本" / "循环看门狗.sh"
+            结果 = subprocess.run(["bash", str(脚本)], env=环境, capture_output=True, text=True, timeout=10)
+            self.assertEqual(结果.returncode, 0, 结果.stdout + 结果.stderr)
+            self.assertEqual(查询日志.read_text().splitlines(), [str(状态目录 / "server")])
+            self.assertFalse(队列标记.exists())
+            self.assertIn("HQ Server 在线，不申请新作业", (根目录 / "数据库" / "runs" / "循环看门狗.log").read_text())
+
+    def test_新主服务拿锁后取消其它同名作业(self):
+        with tempfile.TemporaryDirectory() as 目录:
+            根目录 = Path(目录)
+            (根目录 / "bin").mkdir()
+            命令目录 = 根目录 / "命令"
+            命令目录.mkdir()
+            for 名称 in ("任务守护.sh", "弹性worker.sh"):
+                shutil.copyfile(ROOT / 名称, 根目录 / 名称)
+            操作日志 = 根目录 / "operations.log"
+            脚本内容 = {"hq": '#!/bin/bash\nprintf "hq:%s\\n" "$*" >> "$OPERATIONS_LOG"\n', "hq.native": '#!/bin/bash\nif [[ "${1:-}" == "--version" ]]; then echo "hyperqueue test"; fi\n', "squeue": '#!/bin/bash\nprintf "squeue:%s\\n" "$*" >> "$OPERATIONS_LOG"\nprintf "700\\n701\\n702\\n"\n', "scancel": '#!/bin/bash\nprintf "cancel:%s\\n" "$*" >> "$OPERATIONS_LOG"\n'}
+            for 名称, 内容 in 脚本内容.items():
+                路径 = (根目录 / "bin" / 名称) if 名称.startswith("hq") else 命令目录 / 名称
+                路径.write_text(内容, encoding="utf-8")
+                路径.chmod(0o755)
+            环境 = dict(os.environ, TASKCTL_STATE=str(根目录 / "状态"), TASKCTL_NATIVE_LOCAL=str(根目录 / "bin" / "hq.native"), TASKCTL_AUTOSCALE="0", SLURM_JOB_ID="701", USER="test-user", OPERATIONS_LOG=str(操作日志), PATH=str(命令目录) + os.pathsep + os.environ["PATH"])
+            结果 = subprocess.run(["bash", str(根目录 / "任务守护.sh"), "--gpus", "none", "--cpus", "1", "--run", ":"], env=环境, capture_output=True, text=True, timeout=12)
+            self.assertEqual(结果.returncode, 0, 结果.stdout + 结果.stderr)
+            self.assertEqual(操作日志.read_text().splitlines()[:4], ["squeue:-h -u test-user -n pepopt-loop -t PENDING -o %A", "cancel:700", "cancel:702", "hq:server info"])
+            self.assertIn("主服务已持有共享锁", 结果.stdout)
+
     def test_submission_requires_positive_gpu_memory(self):
         prefix = ["hq", "--output-mode=quiet", "submit"]
         command = ["--", "echo", "gpumem=80", "gpus=9"]
@@ -688,8 +730,15 @@ class PlanningTests(unittest.TestCase):
 
     def test_守护隔离启动实际使用本地HQ副本(self):
         with tempfile.TemporaryDirectory() as 目录:
+            命令目录 = Path(目录) / "命令"
+            命令目录.mkdir()
+            for 名称 in ("squeue", "scancel"):
+                路径 = 命令目录 / 名称
+                路径.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+                路径.chmod(0o755)
             环境 = dict(os.environ, TASKCTL_STATE=目录, TASKCTL_HOME=str(ROOT),
                         TASKCTL_AUTOSCALE="0", TASKCTL_PYTHON=sys.executable,
+                        SLURM_JOB_ID="999999999", PATH=str(命令目录) + os.pathsep + os.environ["PATH"],
                         LD_LIBRARY_PATH="/public_bme2/Share200T/管吉松/envs/af3/lib:" + os.environ.get("LD_LIBRARY_PATH", ""))
             命令 = "/usr/bin/python3 -c 'import os; from pathlib import Path; " \
                    "Path(os.environ[\"TASKCTL_STATE\"] + \"/local.path\").write_text(os.environ[\"TASKCTL_HQ\"])'"
