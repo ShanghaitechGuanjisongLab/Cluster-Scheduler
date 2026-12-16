@@ -28,6 +28,13 @@ QUERY_SPEC.loader.exec_module(QUEUE_QUERY)
 
 
 class 队列查询测试(unittest.TestCase):
+    def test_旧HQ令牌连接被拒绝时识别为尚未启动(self):
+        self.assertTrue(QUEUE_QUERY.HQ尚未启动(RuntimeError(
+            'HQ 查询失败：{"error":"Access token found but HQ server unreachable '
+            '(Connection refused)"}')))
+        self.assertTrue(QUEUE_QUERY.HQ尚未启动(RuntimeError("No running instance")))
+        self.assertFalse(QUEUE_QUERY.HQ尚未启动(RuntimeError("服务返回格式错误")))
+
     def test_三列分别仅在出现非一值时显示且不修改原始记录(self):
         基础记录 = {"作业号": 1, "任务名": "测试任务", "CPU数": 1, "等待任务数": 1, "资源方案": 1, "GPU数": 1.0, "每卡显存下限GiB": 22, "每卡显存上限GiB": 44, "优先级": 21, "妥协优先级": 20}
         可选列 = ("等待数", "方案", "GPU数")
@@ -134,6 +141,23 @@ class 队列查询测试(unittest.TestCase):
 
 
 class GpuResourceTests(unittest.TestCase):
+    def test_包装器线性重试但不重跑任务(self):
+        with tempfile.TemporaryDirectory() as 目录:
+            根目录 = Path(目录)
+            日志 = 根目录 / "调用"
+            解释器 = 根目录 / "解释器"
+            等待器 = 根目录 / "sleep"
+            解释器.write_text('#!/bin/bash\nif [[ "$1" == -c ]]; then printf "probe\n" >> "$CALL_LOG"; [[ $(grep -c ^probe "$CALL_LOG") -ge 12 ]]; else printf "task\n" >> "$CALL_LOG"; exit 23; fi\n')
+            等待器.write_text('#!/bin/bash\nprintf "sleep %s\n" "$1" >> "$CALL_LOG"\n')
+            解释器.chmod(0o755)
+            等待器.chmod(0o755)
+            环境 = dict(os.environ, TASKCTL_PYTHON=str(解释器), CALL_LOG=str(日志), PATH=f'{目录}:{os.environ["PATH"]}')
+            结果 = subprocess.run(["bash", str(ROOT / "任务包装.sh"), "true"], env=环境, capture_output=True, text=True, timeout=5)
+            self.assertEqual(结果.returncode, 23, 结果.stderr)
+            记录 = 日志.read_text().splitlines()
+            self.assertEqual([行 for 行 in 记录 if 行.startswith("sleep ")], [f"sleep {秒}" for 秒 in range(1, 12)])
+            self.assertEqual(记录.count("task"), 1)
+
     def test_旧worker边界查询异常不误停任务(self):
         环境 = dict(os.environ, SLURM_JOB_ID="1", HQ_JOB_ID="2", HQ_RESOURCE_VALUES_gpus="0", TASKCTL_NATIVE_TASK_BOUNDARY="0")
         for 错误 in (subprocess.TimeoutExpired("boundary", 120), OSError("服务离线")):
@@ -229,7 +253,7 @@ class GpuResourceTests(unittest.TestCase):
             状态目录 = 根目录 / "状态"
             查询日志 = 根目录 / "hq.log"
             队列标记 = 根目录 / "squeue.called"
-            for 名称, 内容 in {"hq": '#!/bin/bash\nprintf "%s\\n" "$HQ_SERVER_DIR" >> "$HQ_CALLS"\n', "squeue": '#!/bin/bash\ntouch "$SQUEUE_CALLS"\nexit 1\n', "python": '#!/bin/bash\nprintf "HTR1A,ASIC1A\\n"\n'}.items():
+            for 名称, 内容 in {"hq": '#!/bin/bash\nprintf "%s\\n" "$HQ_SERVER_DIR" >> "$HQ_CALLS"\n', "squeue": '#!/bin/bash\ntouch "$SQUEUE_CALLS"\nprintf "pepopt-loop\\n"\n', "python": '#!/bin/bash\nprintf "HTR1A,ASIC1A\\n"\n'}.items():
                 路径 = (中间层 / "bin" / 名称) if 名称 == "hq" else 命令目录 / 名称
                 路径.write_text(内容, encoding="utf-8")
                 路径.chmod(0o755)
@@ -238,8 +262,8 @@ class GpuResourceTests(unittest.TestCase):
             结果 = subprocess.run(["bash", str(脚本)], env=环境, capture_output=True, text=True, timeout=10)
             self.assertEqual(结果.returncode, 0, 结果.stdout + 结果.stderr)
             self.assertEqual(查询日志.read_text().splitlines(), [str(状态目录 / "server")])
-            self.assertFalse(队列标记.exists())
-            self.assertIn("HQ Server 在线，不申请新作业", (根目录 / "数据库" / "runs" / "循环看门狗.log").read_text())
+            self.assertTrue(队列标记.exists())
+            self.assertIn("HQ Server 在线且主循环作业在线，不申请新作业", (根目录 / "数据库" / "runs" / "循环看门狗.log").read_text())
 
     def test_新主服务拿锁后取消其它同名作业(self):
         with tempfile.TemporaryDirectory() as 目录:
@@ -330,13 +354,14 @@ class GpuResourceTests(unittest.TestCase):
                             path.write_text(json.dumps({"tasks": [task]}))
                             command = ["bash", str(root / "任务控制.sh"), "add-json", str(path)]
                         result = subprocess.run(
-                            command, env=dict(os.environ, RECORDED_ARGS=str(recorded)),
+                            command, env=dict(os.environ, RECORDED_ARGS=str(recorded), TASKCTL_PYTHON=sys.executable),
                             capture_output=True, text=True)
                         self.assertEqual(result.returncode, 0, result.stderr)
                         arguments = json.loads(recorded.read_text())
                         self.assertEqual("gpus=1" in arguments, bool(memory))
                         if memory:
                             self.assertIn("gpumem=" + GPU_WORKER.原生显存范围(memory), arguments)
+                            self.assertIn(f"TASKCTL_PYTHON={sys.executable}", arguments)
                         self.assertEqual(str(root / "任务包装.sh") in arguments, bool(memory))
 
 
@@ -493,7 +518,7 @@ class PlanningTests(unittest.TestCase):
             作业 = [{"id": "old-large", "name": "pepopt-loop", "account": 控制器.account, "partition": "gpu", "gpu_memory": 80}, {"id": "old-small", "name": "pepopt-small", "account": 控制器.account, "partition": "public", "gpu_memory": 32}]
             控制器.snapshot = lambda: (作业, self.offers, {"gpu": {"submit": 3}, "public": {"submit": 1}}, "")
             结果 = 控制器.tick()
-            self.assertEqual([(项["partition"], 项["gpu_memory"]) for 项 in 结果["plan"]], [("gpu", 40)])
+            self.assertEqual(结果["plan"], [])
             self.assertEqual(控制器.memory_mb, 32768)
 
     def test_启动模式用编排脚本而普通扩容用纯worker(self):
@@ -542,6 +567,19 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual([项["offer"].gpu_memory for 项 in 计划], [80, 40, 32, 24])
         self.assertEqual(AUTOSCALE.逐档申请计划([], 节点, {}), [])
         self.assertEqual(AUTOSCALE.逐档申请计划(请求, 节点, {"gpu": {"submit": 0}}), [])
+
+    def test_启动模式每个分区只申请一个通用请求覆盖所有显存档位(self):
+        节点 = [
+            AUTOSCALE.Offer("v100", "gpu", "V100", 32, 8, 1, 100000, ("gpu",)),
+            AUTOSCALE.Offer("a100", "gpu", "A100", 80, 8, 1, 100000, ("gpu",)),
+            AUTOSCALE.Offer("pub", "public", "V100", 32, 8, 1, 100000, ("public",)),
+        ]
+        额度 = {"gpu": {"submit": 2}, "public": {"submit": 1}}
+        计划 = AUTOSCALE.启动分区申请计划(节点, 额度, 每节点CPU=8, 每卡主机内存=32768)
+        self.assertEqual([(项["offer"].partition, 项["offer"].gpu_memory) for 项 in 计划], [("gpu", 80), ("public", 32)])
+        self.assertEqual([项["排除节点"] for 项 in 计划], [[], []])
+        self.assertTrue(all(项["通用显卡"] for 项 in 计划))
+        self.assertEqual(AUTOSCALE.启动分区申请计划(节点, {"gpu": {"submit": 2}, "public": {"submit": 1}}, 已有分区={"gpu"})[0]["offer"].partition, "public")
 
     def test_逐档申请在名额任务或已有档位处停止(self):
         请求 = [AUTOSCALE.Request(编号, 6, 1, 22, 显存上限=40) for 编号 in range(8)]
@@ -727,6 +765,29 @@ class PlanningTests(unittest.TestCase):
             controller.submit(分配, None)
         self.assertNotIn("TASKCTL_HQ", 捕获["环境"])
         self.assertTrue(捕获["参数"][-1].endswith("弹性worker.sh"))
+
+    def test_守护线性恢复且停服命令失败也能退出(self):
+        with tempfile.TemporaryDirectory() as 目录:
+            根目录 = Path(目录)
+            (根目录 / "bin").mkdir()
+            shutil.copyfile(ROOT / "任务守护.sh", 根目录 / "任务守护.sh")
+            程序 = {
+                根目录 / "squeue": "exit 0",
+                根目录 / "bin" / "hq": 'case "$*" in "server start") mkdir -p "$HQ_SERVER_DIR/001"; touch "$HQ_SERVER_DIR/001/access.json"; exec sleep 120 ;; "worker start "*) exec sleep 120 ;; *) exit 1 ;; esac',
+                根目录 / "bin" / "hq.native": '[[ "$1" == --version ]] && echo "hyperqueue test"',
+                根目录 / "服务": 'printf "启动\\n" >> "$TASKCTL_STATE/启动记录"; [[ $(wc -l < "$TASKCTL_STATE/启动记录") -ge 3 ]]',
+            }
+            for 路径, 内容 in 程序.items():
+                路径.write_text(f"#!/bin/bash\n{内容}\n", encoding="utf-8")
+                路径.chmod(0o755)
+            环境 = dict(os.environ, TASKCTL_STATE=str(根目录 / "状态"), TASKCTL_AUTOSCALE="0", SLURM_JOB_ID="1", PATH=f'{目录}:{os.environ["PATH"]}')
+            环境.pop("TASKCTL_NATIVE_LOCAL", None)
+            结果 = subprocess.run(["bash", str(根目录 / "任务守护.sh"), "--gpus", "none", "--run", 'exec "$TASKCTL_STATE/../服务"'], env=环境, capture_output=True, text=True, timeout=15)
+            self.assertEqual(结果.returncode, 0, 结果.stdout + 结果.stderr)
+            self.assertIn("1s 后第 1 次自愈重启", 结果.stdout)
+            self.assertIn("2s 后第 2 次自愈重启", 结果.stdout)
+            self.assertIn("任务守护 已停止", 结果.stdout)
+            self.assertEqual((根目录 / "状态" / "启动记录").read_text().splitlines(), ["启动"] * 3)
 
     def test_守护隔离启动实际使用本地HQ副本(self):
         with tempfile.TemporaryDirectory() as 目录:

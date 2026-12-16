@@ -173,6 +173,12 @@ def Slurm排队摘要():
     return "\n".join(行列表)
 
 
+def HQ尚未启动(错误):
+    """识别作业尚未分配节点或旧访问令牌指向已停止服务的情况。"""
+    文本 = str(错误)
+    return "No running instance" in 文本 or ("Access token found" in 文本 and "Connection refused" in 文本)
+
+
 def 主程序():
     参数解析 = argparse.ArgumentParser(description=__doc__)
     参数解析.add_argument("--状态目录", type=Path, help="共享状态目录，默认遵循 TASKCTL_STATE 或 HQ_SERVER_DIR")
@@ -183,7 +189,7 @@ def 主程序():
         运行列表 = 读取运行任务(查询)
         记录列表 = 读取等待任务(查询)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as 错误:
-        if "No running instance" in str(错误):
+        if HQ尚未启动(错误):
             print("查询时间：" + datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
             print(Slurm排队摘要())
             return 0

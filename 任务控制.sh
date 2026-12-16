@@ -92,7 +92,9 @@ add)
     [ -n "$NAME" ] && ARGS+=(--name "$NAME")
     [ -n "$CWD" ]  && ARGS+=(--cwd "$CWD")
     if [ "$GPUS" -gt 0 ] 2>/dev/null; then
+        PYTHON_BIN="$(type -P "${TASKCTL_PYTHON:-python3}")" || die "找不到任务包装器所需的 Python"
         ARGS+=(--resource "gpus=$GPUS")
+        ARGS+=(--env "TASKCTL_PYTHON=$PYTHON_BIN")
         ARGS+=(--resource "gpumem=$GPU_MEMORY_NATIVE" --env "TASKCTL_GPU_MEMORY_MIN_GB=$GPU_MEMORY_MIN" --env "TASKCTL_GPU_MEMORY_MAX_GB=$GPU_MEMORY_MAX")
         # 包装器把 HQ_RESOURCE_VALUES_gpus 翻译成 CUDA_VISIBLE_DEVICES
         set -- bash "$HERE/任务包装.sh" "$@"
@@ -108,7 +110,7 @@ add)
 add-json)
     [ -n "${1:-}" ] && [ -f "$1" ] || die "用法：$0 add-json <任务.json>"
     need_server
-    python3 - "$1" "$HERE" <<'PYEOF' || die "批量添加失败"
+    "${TASKCTL_PYTHON:-python3}" - "$1" "$HERE" <<'PYEOF' || die "批量添加失败"
 import json, subprocess, sys, os
 path, here = sys.argv[1], sys.argv[2]
 sys.path.insert(0, here)
@@ -133,6 +135,7 @@ for it in items:
     if gpus > 0 and 下限 > 0:
         args += ["--resource", f"gpus={gpus}",
                  "--resource", f"gpumem={原生显存范围((下限, 上限), gpus)}", "--env", f"TASKCTL_GPU_MEMORY_MIN_GB={下限}", "--env", f"TASKCTL_GPU_MEMORY_MAX_GB={上限}"]
+        args += ["--env", f"TASKCTL_PYTHON={sys.executable}"]
         argv = ["bash", os.path.join(here, "任务包装.sh")] + argv
     args += ["--"] + argv
     r = subprocess.run(args, capture_output=True, text=True)

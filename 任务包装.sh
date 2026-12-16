@@ -11,4 +11,14 @@ if [ -n "${HQ_RESOURCE_VALUES_gpus:-}" ]; then
 fi
 
 HERE="${TASKCTL_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
-exec "${TASKCTL_PYTHON:-python3}" "$HERE/GPUworker.py" --task "$@"
+PYTHON_BIN="${TASKCTL_PYTHON:-python3}"
+RETRY_DELAY=1
+trap 'exit 143' TERM
+trap 'exit 130' INT
+while ! "$PYTHON_BIN" -c 'import sys; sys.exit(sys.version_info < (3, 9))'; do
+    echo "⚠️ 任务包装器的 Python 尚未就绪，${RETRY_DELAY}s 后重试：$PYTHON_BIN" >&2
+    sleep "$RETRY_DELAY" &
+    wait "$!"
+    RETRY_DELAY=$((RETRY_DELAY + 1))
+done
+exec "$PYTHON_BIN" "$HERE/GPUworker.py" --task "$@"

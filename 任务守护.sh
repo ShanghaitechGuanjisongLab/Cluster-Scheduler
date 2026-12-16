@@ -10,7 +10,7 @@
 #       客户端（登录节点上的 任务控制.sh）经内网 TCP 连 server 提交任务，访问凭据放在共享盘 运行状态/server/ 下，两端都可见。
 #
 # 用法（通常充当作业脚本主体，让它成为前台进程）：
-#     bash 任务守护.sh [--gpus 0,1,2,3] [--cpus 16] [--run "命令"] \                      [--reload-code 42] [--reload-timeout 25] [--max-restarts 10]
+#     bash 任务守护.sh [--gpus 0,1,2,3] [--cpus 16] [--run "命令"] [--reload-code 42] [--reload-timeout 25]
 #
 # 参数：
 #   --gpus             GPU 卡号列表（逗号分隔）；默认取 SLURM 注入的
@@ -19,7 +19,6 @@
 #   --run "命令"       托管一个长驻前台服务；不带此参数时守护只提供 HQ
 #   --reload-code N    受管服务以此码退出 → 自动重启（换代码但保留节点），默认 42
 #   --reload-timeout T 重启请求后等服务优雅退出的秒数，超时升级 SIGKILL，默认 25
-#   --max-restarts N   受管服务异常退出的自愈上限，默认 10（重载码退出不计数）
 #   --adopt-worker     不新建 worker，而是**接管**已注册的那个（探活改走 hq worker list）。
 #                      用于守护中途死亡后补看管：此时 server 与 worker 往往还活着，再起一个 worker 会让 HQ 以为多出资源而向同一张卡并发派任务
 #
@@ -78,7 +77,6 @@ CPUS="${SLURM_CPUS_PER_TASK:-$(nproc)}"
 RUN_CMD=""
 RELOAD_CODE=42
 RELOAD_TIMEOUT=25
-MAX_RESTARTS=10
 ADOPT_WORKER=0
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -87,7 +85,6 @@ while [ $# -gt 0 ]; do
         --run) RUN_CMD="$2"; shift 2 ;;
         --reload-code) RELOAD_CODE="$2"; shift 2 ;;
         --reload-timeout) RELOAD_TIMEOUT="$2"; shift 2 ;;
-        --max-restarts) MAX_RESTARTS="$2"; shift 2 ;;
         --adopt-worker) ADOPT_WORKER=1; shift ;;
         -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
         *) echo "未知参数：$1（--help 查看用法）" >&2; exit 2 ;;
@@ -173,6 +170,18 @@ stop_service() {
     SVC_PID=""
 }
 
+stop_owned_process() {
+    local pid="$1" grace="$2" deadline=$((SECONDS + $2))
+    [ -n "$pid" ] || return 0
+    while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+        sleep 1
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "⚠️ 自有进程 $pid 在 ${grace}s 内未退出，发送 SIGKILL" >&2
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
+}
+
 cleanup() {
     trap - TERM INT EXIT
     echo "任务守护 退出中：$(date)"
@@ -181,11 +190,14 @@ cleanup() {
     # 接管的 worker 不是本进程启的，不得代它收尸（否则会把仍在服务作业的 worker 杀掉）
     [ -n "$WORKER_PID" ] && kill "$WORKER_PID" 2>/dev/null
     if [ "$SERVER_OWNED" = 1 ] && [ -f "$HERE/自动扩容.py" ]; then
-        "${TASKCTL_PYTHON:-python3}" "$HERE/自动扩容.py" cleanup >/dev/null 2>&1 || true
+        timeout -k 2s 10s "${TASKCTL_PYTHON:-python3}" "$HERE/自动扩容.py" cleanup >/dev/null 2>&1 || echo "⚠️ 扩容清理未完成" >&2
     fi
     # 只管自己启的 server：复用外部 server 时不得把它关掉（否则其他调用方会断联）。
-    [ "$SERVER_OWNED" = 1 ] && "$HQ" server stop >/dev/null 2>&1
-    wait 2>/dev/null
+    if [ "$SERVER_OWNED" = 1 ]; then
+        timeout -k 2s 5s "$TASKCTL_HQ" server stop >/dev/null 2>&1 || kill -TERM "$SERVER_PID" 2>/dev/null || true
+        stop_owned_process "$SERVER_PID" 5
+    fi
+    stop_owned_process "$WORKER_PID" 5
     echo "任务守护 已停止：$(date)"
     exit "$EXIT_RC"
 }
@@ -252,6 +264,7 @@ fi
 # ---- 受管前台服务（--run 指定时为作业主体，输出继承本脚本的 stdout/stderr）----
 start_service() {
     [ -n "$RUN_CMD" ] || return 0
+    SVC_RETRY_AT=0
     bash -c "$RUN_CMD" &
     SVC_PID=$!
     echo "✅ 受管服务已启动（pid=$SVC_PID）"
@@ -272,8 +285,7 @@ fi
 # 重启受管服务而不动守护自身 → SLURM 作业不退出 → 计算节点不释放。
 request_reload() {
     rm -f "$RELOAD_FLAG"
-    if [ -z "$SVC_PID" ] || ! kill -0 "$SVC_PID" 2>/dev/null; then
-        echo "⚠️ 受管服务不在运行，忽略重启请求"
+    if [ -z "$RUN_CMD" ]; then
         return 0
     fi
     echo "🔁 收到重启请求 → 重启受管服务（作业与节点分配保持不变）"
@@ -284,8 +296,10 @@ request_reload() {
 
 # ---- 常驻监控循环 ----
 WORKER_RESTARTS=0
+SVC_RETRY_AT=0
+WORKER_RETRY_AT=0
 while true; do
-    sleep 5
+    sleep 1
     if [ -f "$STOP_FLAG" ]; then
         echo "收到停止标志 $STOP_FLAG"
         break
@@ -297,7 +311,7 @@ while true; do
     else
         "$HQ" server info >/dev/null 2>&1 || { echo "⚠️ 复用的 server 已失联"; EXIT_RC=1; break; }
     fi
-    # 受管服务退出码三态：0 收工；重载码换代码重启；其余异常自愈（带上限）。
+    # 受管服务退出码三态：0 收工；重载码换代码重启；其余异常按秒递增等待。
     if [ -n "$SVC_PID" ] && ! kill -0 "$SVC_PID" 2>/dev/null; then
         wait "$SVC_PID" 2>/dev/null
         svc_rc=$?
@@ -311,25 +325,24 @@ while true; do
             start_service
         else
             SVC_CRASHES=$((SVC_CRASHES + 1))
-            if [ "$SVC_CRASHES" -gt "$MAX_RESTARTS" ]; then
-                echo "❌ 受管服务反复异常退出（最近码 $svc_rc）达上限 $MAX_RESTARTS" >&2
-                EXIT_RC=1
-                break
-            fi
-            echo "⚠️ 受管服务异常退出（码 $svc_rc），第 $SVC_CRASHES 次自愈重启"
-            SVC_RESTARTS=$((SVC_RESTARTS + 1))
-            start_service
+            SVC_RETRY_AT=$((SECONDS + SVC_CRASHES))
+            rm -f "$SERVICE_INFO"
+            echo "⚠️ 受管服务异常退出（码 $svc_rc），${SVC_CRASHES}s 后第 $SVC_CRASHES 次自愈重启"
         fi
     fi
-    if ! worker_alive; then
-        WORKER_RESTARTS=$((WORKER_RESTARTS + 1))
-        if [ "$WORKER_RESTARTS" -gt 10 ]; then
-            echo "❌ worker 反复崩溃达 10 次，放弃重启" >&2
-            EXIT_RC=1
-            break
+    if (( SVC_RETRY_AT > 0 && SECONDS >= SVC_RETRY_AT )); then
+        SVC_RESTARTS=$((SVC_RESTARTS + 1))
+        start_service
+    fi
+    if (( WORKER_RETRY_AT > 0 )); then
+        if (( SECONDS >= WORKER_RETRY_AT )); then
+            WORKER_RETRY_AT=0
+            start_worker
         fi
-        echo "⚠️ worker 意外退出，第 $WORKER_RESTARTS 次重启"
-        start_worker
+    elif ! worker_alive; then
+        WORKER_RESTARTS=$((WORKER_RESTARTS + 1))
+        WORKER_RETRY_AT=$((SECONDS + WORKER_RESTARTS))
+        echo "⚠️ worker 意外退出，${WORKER_RESTARTS}s 后第 $WORKER_RESTARTS 次重启"
     fi
 done
 

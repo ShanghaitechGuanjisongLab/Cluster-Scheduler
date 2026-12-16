@@ -143,6 +143,33 @@ def 逐档申请计划(请求列表, 节点列表, 额度, 已有档位=(), 每�
     return 计划
 
 
+def 启动分区申请计划(节点列表, 额度, 已有分区=(), 每节点CPU=8, 每卡主机内存=65536):
+    """HQ 冷启动时每个分区提交一个通用 GPU 请求，覆盖该分区全部显存档位。"""
+    剩余额度 = {名称: dict(数值) for 名称, 数值 in 额度.items()}
+    已有分区 = set(已有分区)
+    计划 = []
+    for 分区 in sorted({节点.partition for 节点 in 节点列表}):
+        if 分区 in 已有分区:
+            continue
+        候选 = sorted((节点 for 节点 in 节点列表 if 节点.partition == 分区), key=lambda 节点: (-节点.gpu_memory, 节点.gpu_type, 节点.node))
+        for 节点 in 候选:
+            限额列表 = [剩余额度[键] for 键 in 节点.budget_keys]
+            CPU = min(每节点CPU, 节点.max_job_cpus, 节点.配置CPU if 节点.配置CPU is not None else math.inf)
+            主机内存 = math.ceil(每卡主机内存)
+            if CPU < 1 or 节点.max_job_gpus < 1 or 主机内存 > 节点.max_job_memory_mb:
+                continue
+            if (节点.配置GPU is not None and 1 > 节点.配置GPU) or (节点.配置主机内存 is not None and 主机内存 > 节点.配置主机内存):
+                continue
+            if any(限额.get("submit", math.inf) < 1 for 限额 in 限额列表):
+                continue
+            计划.append({"job_id": len(计划) + 1, "priority": 0, "offer": 节点, "cpus": int(CPU), "gpus": 1, "memory_mb": 主机内存, "显存妥协": False, "通用显卡": True, "排除节点": []})
+            for 限额 in 限额列表:
+                if "submit" in 限额:
+                    限额["submit"] -= 1
+            break
+    return 计划
+
+
 def memory_mb(value):
     match = re.fullmatch(r"([0-9.]+)([KMGTPE]?)(?:[cn])?", value or "", re.I)
     if not match:
@@ -602,7 +629,11 @@ class Controller:
         保留作业.update(registered)
         保留作业.add(self.env.get("SLURM_JOB_ID", "") if hasattr(self, "env") else "")
         已有档位 = {(作业["partition"], 作业["gpu_memory"]) for 作业 in jobs if 作业["account"] == getattr(self, "account", 作业["account"]) and (作业["name"].startswith(("hq-elastic-", "hq-bootstrap-")) or str(作业["id"]) in 保留作业) and (作业.get("state", "PENDING") == "PENDING" or (作业.get("state") == "RUNNING" and str(作业["id"]) not in registered))}
-        allocations = 逐档申请计划(requests, offers, budgets, 已有档位=已有档位, 每节点CPU=self.cpus, 每卡主机内存=self.memory_mb)
+        if getattr(self, "启动模式", False):
+            已有分区 = {作业["partition"] for 作业 in jobs if 作业["account"] == self.account and 作业.get("state", "PENDING") in ("PENDING", "RUNNING")}
+            allocations = 启动分区申请计划(offers, budgets, 已有分区=已有分区, 每节点CPU=self.cpus, 每卡主机内存=self.memory_mb)
+        else:
+            allocations = 逐档申请计划(requests, offers, budgets, 已有档位=已有档位, 每节点CPU=self.cpus, 每卡主机内存=self.memory_mb)
         升级计划 = []
         GPU请求 = [请求 for 请求 in requests if 请求.gpus > 0 and 请求.gpu_memory > 0]
         剩余需求 = list(requests)
